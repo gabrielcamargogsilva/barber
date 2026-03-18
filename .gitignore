@@ -1,0 +1,11 @@
+# Cache do Python
+__pycache__/
+*.pyc
+
+# Variáveis de Ambiente (Segurança!)
+.env
+
+# Base de dados local (se usares SQLite)
+*.db
+
+criar_admin_manual.py
