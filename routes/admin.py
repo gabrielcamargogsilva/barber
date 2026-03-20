@@ -281,10 +281,19 @@ def admin_relatorio_servicos():
 
 # ─── Serviços ─────────────────────────────────────────────────────────────────
 
-@admin_bp.route('/admin/servicos', methods=['POST'])
+@admin_bp.route('/admin/servicos', methods=['GET', 'POST'])
 @admin_required
-def admin_criar_servico():
+def admin_servicos():
     barbearia_id = get_barbearia_id()
+
+    if request.method == 'GET':
+        servicos = Servico.query.filter_by(barbearia_id=barbearia_id).all()
+        return jsonify([
+            {"id": s.id, "nome": s.nome, "valor": float(s.valor)}
+            for s in servicos
+        ]), 200
+
+    # POST — criar serviço
     barbearia    = Barbearia.query.get(barbearia_id)
     dados        = request.get_json()
 

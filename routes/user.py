@@ -13,7 +13,12 @@ logger = logging.getLogger(__name__)
 
 user_bp = Blueprint('user', __name__)
 
-EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+EMAIL_RE    = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+TELEFONE_RE = re.compile(r'^\+?[\d\s\(\)\-]{10,20}$')
+
+def _normalizar_telefone(telefone: str) -> str:
+    """Remove tudo que não é dígito para armazenar padronizado."""
+    return re.sub(r'\D', '', telefone)
 
 
 # ─── Cadastro ─────────────────────────────────────────────────────────────────
@@ -27,11 +32,11 @@ def cadastro():
     nome         = dados.get('nome', '').strip()
     email        = dados.get('email', '').strip().lower()
     senha        = dados.get('senha', '')
+    telefone     = dados.get('telefone', '').strip()
     barbearia_id = dados.get('barbearia_id')
 
-    # Valida campos obrigatórios
-    if not nome or not email or not senha:
-        return jsonify({"erro": "Nome, email e senha são obrigatórios."}), 400
+    if not nome or not email or not senha or not telefone:
+        return jsonify({"erro": "Nome, email, telefone e senha são obrigatórios."}), 400
 
     if not barbearia_id:
         return jsonify({"erro": "barbearia_id é obrigatório."}), 400
@@ -39,7 +44,13 @@ def cadastro():
     if not EMAIL_RE.match(email):
         return jsonify({"erro": "Email inválido."}), 400
 
-    # Email único por barbearia
+    if not TELEFONE_RE.match(telefone):
+        return jsonify({"erro": "Telefone inválido. Use o formato (11) 99999-9999."}), 400
+
+    telefone_normalizado = _normalizar_telefone(telefone)
+    if len(telefone_normalizado) < 10 or len(telefone_normalizado) > 13:
+        return jsonify({"erro": "Telefone deve ter entre 10 e 13 dígitos."}), 400
+
     from models import Barbearia
     if not Barbearia.query.get(barbearia_id):
         return jsonify({"erro": "Barbearia não encontrada."}), 404
@@ -47,8 +58,16 @@ def cadastro():
     if Cliente.query.filter_by(email=email, barbearia_id=barbearia_id).first():
         return jsonify({"erro": "Este email já está registrado nesta barbearia."}), 400
 
+    if Cliente.query.filter_by(telefone=telefone_normalizado, barbearia_id=barbearia_id).first():
+        return jsonify({"erro": "Este telefone já está cadastrado nesta barbearia."}), 400
+
     try:
-        novo_cliente = Cliente(nome=nome, email=email, barbearia_id=barbearia_id)
+        novo_cliente = Cliente(
+            nome=nome,
+            email=email,
+            telefone=telefone_normalizado,
+            barbearia_id=barbearia_id
+        )
         novo_cliente.criptografar_senha(senha)
         db.session.add(novo_cliente)
         db.session.commit()
@@ -87,12 +106,6 @@ def login():
 
 
 # ─── Login Google ─────────────────────────────────────────────────────────────
-# FIX: A rota original aceitava qualquer email sem verificação, permitindo
-# que qualquer pessoa se passasse por outro usuário.
-# A correção exige o id_token do Google e o valida com a biblioteca oficial.
-#
-# Para usar: instale google-auth  →  pip install google-auth
-# Defina GOOGLE_CLIENT_ID no .env com o client ID do seu projeto no Google Cloud.
 
 @user_bp.route('/login-google', methods=['POST'])
 def login_google():
@@ -141,15 +154,14 @@ def login_google():
             db.session.commit()
         except Exception as e:
             db.session.rollback()
-            logger.error("Erro ao criar usuário Google: %s", e)
-            return jsonify({"erro": "Erro interno. Tente novamente."}), 500
+            logger.error("Erro ao criar cliente Google: %s", e)
+            return jsonify({"erro": "Erro interno."}), 500
 
-    jwt_token = create_access_token(identity=str(cliente.id))
-    return jsonify({
-        "token": jwt_token,
-        "nome": cliente.nome,
-        "novo_usuario": not cliente.senha_hash,
-    }), 200
+    token_jwt = create_access_token(
+        identity=str(cliente.id),
+        additional_claims={"barbearia_id": cliente.barbearia_id}
+    )
+    return jsonify({"token": token_jwt, "nome": cliente.nome}), 200
 
 
 # ─── Serviços ─────────────────────────────────────────────────────────────────
@@ -157,17 +169,14 @@ def login_google():
 @user_bp.route('/servicos', methods=['GET'])
 def listar_servicos():
     barbearia_id = request.args.get('barbearia_id', type=int)
-    query = Servico.query
-    if barbearia_id:
-        query = query.filter_by(barbearia_id=barbearia_id)
-    servicos = query.all()
+    if not barbearia_id:
+        return jsonify({"erro": "O parâmetro 'barbearia_id' é obrigatório."}), 400
+    servicos = Servico.query.filter_by(barbearia_id=barbearia_id).all()
     lista = [{"id": s.id, "nome": s.nome, "valor": float(s.valor)} for s in servicos]
     return jsonify(lista), 200
 
 
 # ─── Info pública da barbearia ────────────────────────────────────────────────
-# Rota pública — retorna nome, endereço, contato e horários para exibir ao cliente.
-# Aceita ?barbearia_id=1 ou ?slug=gois-barber
 
 @user_bp.route('/barbearia/info', methods=['GET'])
 def barbearia_info():
@@ -188,14 +197,14 @@ def barbearia_info():
     config = Configuracao.query.filter_by(barbearia_id=barbearia.id).first()
 
     return jsonify({
-        "id":            barbearia.id,
-        "nome":          config.nome_barbearia if config and config.nome_barbearia else barbearia.nome,
-        "slug":          barbearia.slug,
-        "endereco":      config.endereco       if config else None,
-        "contato":       config.contato        if config else None,
+        "id":             barbearia.id,
+        "nome":           config.nome_barbearia if config and config.nome_barbearia else barbearia.nome,
+        "slug":           barbearia.slug,
+        "endereco":       config.endereco       if config else None,
+        "contato":        config.contato        if config else None,
         "horario_inicio": config.horario_inicio.strftime('%H:%M') if config else None,
         "horario_final":  config.horario_final.strftime('%H:%M')  if config else None,
-        "ativo":         barbearia.ativo,
+        "ativo":          barbearia.ativo,
     }), 200
 
 
@@ -219,7 +228,6 @@ def realizar_agendamento():
     if not barbearia_id:
         return jsonify({"erro": "Sessão inválida. Faça login novamente."}), 401
 
-    # Garante que o serviço pertence à barbearia do cliente
     if not Servico.query.filter_by(id=servico_id, barbearia_id=barbearia_id).first():
         return jsonify({"erro": "Serviço não encontrado."}), 404
 
@@ -239,7 +247,6 @@ def realizar_agendamento():
                     f"O limite é {limite_futuro.strftime('%d-%m-%Y')}."
         }), 400
 
-    # Valida horário de funcionamento usando a config DA barbearia correta
     config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
     if config:
         hora = data_agendamento.time()
@@ -248,7 +255,6 @@ def realizar_agendamento():
         if config.inicio_intervalo <= hora < config.final_intervalo:
             return jsonify({"erro": "O barbeiro está no intervalo."}), 400
 
-    # Verifica se o horário ainda está livre (checagem antes de inserir)
     conflito = Agendamento.query.filter_by(
         barbearia_id=barbearia_id,
         data_hora=data_agendamento
@@ -256,7 +262,6 @@ def realizar_agendamento():
     if conflito:
         return jsonify({"erro": "Este horário já foi reservado. Escolha outro."}), 409
 
-    # Captura IntegrityError para race condition (dois clientes simultâneos)
     try:
         novo_agendamento = Agendamento(
             cliente_id=int(cliente_id),
@@ -293,7 +298,6 @@ def horarios_disponiveis():
     except ValueError:
         return jsonify({"erro": "Formato de data inválido. Use YYYY-MM-DD"}), 400
 
-    # Configuração da barbearia correta (não .first() global)
     config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
     if not config:
         return jsonify({
@@ -302,7 +306,6 @@ def horarios_disponiveis():
 
     duracao = timedelta(minutes=getattr(config, 'duracao_minutos', None) or 60)
 
-    # Gera todos os slots possíveis do dia, excluindo intervalo
     horarios_possiveis = []
     atual = datetime.combine(data_escolhida, config.horario_inicio)
     fim   = datetime.combine(data_escolhida, config.horario_final)
@@ -313,7 +316,6 @@ def horarios_disponiveis():
             horarios_possiveis.append(atual)
         atual += duracao
 
-    # Horários ocupados: apenas agendamentos ATIVOS da barbearia naquele dia
     agendamentos_dia = Agendamento.query.filter(
         Agendamento.barbearia_id == barbearia_id,
         db.func.date(Agendamento.data_hora) == data_escolhida,
@@ -345,11 +347,11 @@ def agendamento_usuario():
     )
     resultado = [
         {
-            "id":       a.id,
+            "id":        a.id,
             "data_hora": a.data_hora.strftime('%d-%m-%Y %H:%M'),
-            "servico":  a.servicos.nome  if a.servicos else "Sem Serviço",
-            "valor":    float(a.servicos.valor) if a.servicos else 0.0,
-            "status":   str(a.status),
+            "servico":   a.servicos.nome  if a.servicos else "Sem Serviço",
+            "valor":     float(a.servicos.valor) if a.servicos else 0.0,
+            "status":    str(a.status),
         }
         for a in agendamentos
     ]
@@ -357,46 +359,36 @@ def agendamento_usuario():
 
 
 # ─── Cancelar agendamento ─────────────────────────────────────────────────────
-# FIX: Método alterado de PUT para PATCH (atualização parcial de status)
 
 @user_bp.route('/cancelar-agendamento/<int:agendamento_id>', methods=['PATCH'])
 @jwt_required()
 def cancelar_agendamento(agendamento_id):
-    cliente_id = int(get_jwt_identity())
+    cliente_id   = int(get_jwt_identity())
+    barbearia_id = get_jwt().get('barbearia_id')
 
-    agendamento = Agendamento.query.get(agendamento_id)
+    agendamento = Agendamento.query.filter_by(
+        id=agendamento_id,
+        cliente_id=cliente_id,
+        barbearia_id=barbearia_id
+    ).first()
+
     if not agendamento:
         return jsonify({"erro": "Agendamento não encontrado."}), 404
 
-    if agendamento.cliente_id != cliente_id:
-        return jsonify({"erro": "Permissão negada. Este agendamento não te pertence."}), 403
-
-    if agendamento.data_hora < datetime.now():
-        return jsonify({"erro": "Não é possível cancelar um agendamento que já passou."}), 400
+    if agendamento.status in ('cancelado', 'concluído'):
+        return jsonify({"erro": f"Não é possível cancelar um agendamento '{agendamento.status}'."}), 400
 
     try:
-        agendamento.status = "cancelado"
+        agendamento.status = 'cancelado'
         db.session.commit()
         return jsonify({"msg": "Agendamento cancelado com sucesso."}), 200
     except Exception as e:
         db.session.rollback()
         logger.error("Erro ao cancelar agendamento %s: %s", agendamento_id, e)
-        return jsonify({"erro": "Erro interno. Tente novamente."}), 500
+        return jsonify({"erro": "Erro interno."}), 500
 
 
-# ─── Perfil ───────────────────────────────────────────────────────────────────
-
-@user_bp.route('/perfil', methods=['GET'])
-@jwt_required()
-def perfil():
-    cliente_id = get_jwt_identity()
-    cliente = Cliente.query.get(cliente_id)
-    if not cliente:
-        return jsonify({"erro": "Cliente não encontrado."}), 404
-    return jsonify({"id": cliente.id, "nome": cliente.nome, "email": cliente.email}), 200
-
-
-# ─── Recuperar senha ──────────────────────────────────────────────────────────
+# ─── Recuperação de senha ─────────────────────────────────────────────────────
 
 @user_bp.route('/recuperar-senha', methods=['POST'])
 def recuperar_senha():
@@ -408,28 +400,27 @@ def recuperar_senha():
     if not email:
         return jsonify({"erro": "Email é obrigatório."}), 400
 
-    usuario = (
-        Cliente.query.filter_by(email=email).first() or
-        UsuarioAdmin.query.filter_by(email=email).first()
-    )
-    if not usuario:
-        # Resposta genérica para não confirmar existência de emails
-        return jsonify({"msg": "Se este email estiver cadastrado, você receberá o código em breve."}), 200
+    cliente = Cliente.query.filter_by(email=email).first()
+    if cliente:
+        from datetime import timedelta
+        codigo  = gerar_codigo()
+        expira  = datetime.utcnow() + timedelta(minutes=15)
+        cliente.reset_password_code    = codigo
+        cliente.reset_password_expires = expira
+        try:
+            db.session.commit()
+            msg = Message(
+                subject="Código de recuperação de senha",
+                recipients=[email],
+                body=f"Seu código de recuperação é: {codigo}\nEle expira em 15 minutos."
+            )
+            mail.send(msg)
+        except Exception as e:
+            db.session.rollback()
+            logger.error("Erro ao enviar email de recuperação: %s", e)
 
-    codigo = gerar_codigo()
-    usuario.reset_password_code    = codigo
-    usuario.reset_password_expires = datetime.now() + timedelta(minutes=15)
-
-    try:
-        db.session.commit()
-        msg = Message("Código de Recuperação de Senha", recipients=[email])
-        msg.body = f"Seu código de recuperação é: {codigo}. Ele expira em 15 minutos."
-        mail.send(msg)
-        return jsonify({"msg": "Se este email estiver cadastrado, você receberá o código em breve."}), 200
-    except Exception as e:
-        db.session.rollback()
-        logger.error("Erro ao enviar recuperação de senha para %s: %s", email, e)
-        return jsonify({"erro": "Erro ao processar solicitação. Tente novamente."}), 500
+    # Resposta genérica para não revelar se o email existe
+    return jsonify({"msg": "Se o e-mail existir, você receberá o código em breve."}), 200
 
 
 # ─── Redefinir senha ──────────────────────────────────────────────────────────
@@ -444,31 +435,25 @@ def redefinir_senha():
     codigo     = dados.get('codigo', '').strip()
     nova_senha = dados.get('nova_senha', '')
 
-    if not all([email, codigo, nova_senha]):
+    if not email or not codigo or not nova_senha:
         return jsonify({"erro": "Email, código e nova senha são obrigatórios."}), 400
 
-    usuario = (
-        Cliente.query.filter_by(email=email).first() or
-        UsuarioAdmin.query.filter_by(email=email).first()
-    )
-    if not usuario:
-        return jsonify({"erro": "Usuário não encontrado."}), 404
+    cliente = Cliente.query.filter_by(email=email).first()
+    if not cliente or cliente.reset_password_code != codigo:
+        return jsonify({"erro": "Código inválido ou expirado."}), 400
 
-    if usuario.reset_password_code != codigo:
-        return jsonify({"erro": "Código inválido."}), 400
-
-    if datetime.now() > usuario.reset_password_expires:
-        return jsonify({"erro": "Código expirado."}), 400
+    if cliente.reset_password_expires and datetime.utcnow() > cliente.reset_password_expires:
+        return jsonify({"erro": "Código expirado. Solicite um novo."}), 400
 
     try:
-        usuario.criptografar_senha(nova_senha)
-        usuario.reset_password_code    = None
-        usuario.reset_password_expires = None
+        cliente.criptografar_senha(nova_senha)
+        cliente.reset_password_code    = None
+        cliente.reset_password_expires = None
         db.session.commit()
         return jsonify({"msg": "Senha redefinida com sucesso!"}), 200
     except ValueError as e:
         return jsonify({"erro": str(e)}), 400
     except Exception as e:
         db.session.rollback()
-        logger.error("Erro ao redefinir senha para %s: %s", email, e)
-        return jsonify({"erro": "Erro interno. Tente novamente."}), 500
+        logger.error("Erro ao redefinir senha: %s", e)
+        return jsonify({"erro": "Erro interno."}), 500

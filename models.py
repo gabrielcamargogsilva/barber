@@ -208,14 +208,15 @@ class Cliente(SenhaMixin, db.Model):
     nome         = db.Column(db.String(255), nullable=False)
     email        = db.Column(db.String(120), nullable=False)
     is_google    = db.Column(db.Boolean, default=False)
-    telefone     = db.Column(db.String(20), nullable=True)
+    telefone     = db.Column(db.String(20), nullable=False)   # obrigatório e único por barbearia
     barbearia_id = db.Column(db.Integer, db.ForeignKey('barbearia.id'), nullable=False)
 
     barbearia    = relationship("Barbearia",   back_populates="clientes")
     agendamentos = relationship("Agendamento", back_populates="cliente")
 
     __table_args__ = (
-        db.UniqueConstraint('email', 'barbearia_id', name='uq_cliente_email_barbearia'),
+        db.UniqueConstraint('email',    'barbearia_id', name='uq_cliente_email_barbearia'),
+        db.UniqueConstraint('telefone', 'barbearia_id', name='uq_cliente_telefone_barbearia'),
     )
 
     def __repr__(self):
@@ -284,10 +285,6 @@ class Configuracao(db.Model):
     inicio_intervalo = db.Column(db.Time, nullable=False)
     final_intervalo  = db.Column(db.Time, nullable=False)
     duracao_minutos  = db.Column(db.Integer, default=60, nullable=False)  # slots de agendamento
-    # URL pública de agendamento exibida no painel do admin.
-    # Gerada automaticamente com base no slug da barbearia,
-    # mas pode ser sobrescrita manualmente se necessário.
-    url_agendamento  = db.Column(db.String(500), nullable=True)
 
     barbearia = relationship("Barbearia", back_populates="configuracao")
 
