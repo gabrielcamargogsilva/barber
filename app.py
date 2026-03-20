@@ -6,7 +6,7 @@ import os
 from routes.user import user_bp
 from routes.admin import admin_bp
 from routes.master import master_bp
-
+import models
 app = Flask(__name__)
 
 app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")

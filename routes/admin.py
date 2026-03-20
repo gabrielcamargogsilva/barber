@@ -104,6 +104,7 @@ def admin_configuracao():
         config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
         if not config:
             return jsonify({"erro": "Configuração não encontrada."}), 404
+        barbearia = Barbearia.query.get(barbearia_id)
         return jsonify({
             "nome_barbearia":   config.nome_barbearia,
             "endereco":         config.endereco,
@@ -113,6 +114,7 @@ def admin_configuracao():
             "inicio_intervalo": config.inicio_intervalo.strftime('%H:%M'),
             "final_intervalo":  config.final_intervalo.strftime('%H:%M'),
             "duracao_minutos":  config.duracao_minutos,
+            "slug":             barbearia.slug if barbearia else None,
         }), 200
 
     dados = request.get_json()

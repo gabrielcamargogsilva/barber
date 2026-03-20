@@ -252,7 +252,7 @@ class Agendamento(db.Model):
     status       = db.Column(
         db.Enum('confirmado', 'pendente', 'cancelado', 'concluído', name='agendamento_status'),
         nullable=False,
-        default='confirmado'
+        default='pendente'
     )
 
     barbearia = relationship("Barbearia",  back_populates="agendamentos")
@@ -284,6 +284,10 @@ class Configuracao(db.Model):
     inicio_intervalo = db.Column(db.Time, nullable=False)
     final_intervalo  = db.Column(db.Time, nullable=False)
     duracao_minutos  = db.Column(db.Integer, default=60, nullable=False)  # slots de agendamento
+    # URL pública de agendamento exibida no painel do admin.
+    # Gerada automaticamente com base no slug da barbearia,
+    # mas pode ser sobrescrita manualmente se necessário.
+    url_agendamento  = db.Column(db.String(500), nullable=True)
 
     barbearia = relationship("Barbearia", back_populates="configuracao")
 

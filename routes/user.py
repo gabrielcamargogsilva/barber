@@ -1,7 +1,7 @@
 from flask import Blueprint, request, jsonify
 from config import db, mail
 from models import Cliente, Servico, Configuracao, Agendamento, UsuarioAdmin
-from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity
+from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity, get_jwt
 from datetime import datetime, timedelta
 from flask_mail import Message
 from sqlalchemy.exc import IntegrityError
@@ -77,7 +77,10 @@ def login():
 
     cliente = Cliente.query.filter_by(email=email).first()
     if cliente and cliente.checar_senha(senha):
-        token = create_access_token(identity=str(cliente.id))
+        token = create_access_token(
+            identity=str(cliente.id),
+            additional_claims={"barbearia_id": cliente.barbearia_id}
+        )
         return jsonify({"token": token, "nome": cliente.nome}), 200
 
     return jsonify({"erro": "Credenciais inválidas."}), 401
@@ -153,9 +156,47 @@ def login_google():
 
 @user_bp.route('/servicos', methods=['GET'])
 def listar_servicos():
-    servicos = Servico.query.all()
+    barbearia_id = request.args.get('barbearia_id', type=int)
+    query = Servico.query
+    if barbearia_id:
+        query = query.filter_by(barbearia_id=barbearia_id)
+    servicos = query.all()
     lista = [{"id": s.id, "nome": s.nome, "valor": float(s.valor)} for s in servicos]
     return jsonify(lista), 200
+
+
+# ─── Info pública da barbearia ────────────────────────────────────────────────
+# Rota pública — retorna nome, endereço, contato e horários para exibir ao cliente.
+# Aceita ?barbearia_id=1 ou ?slug=gois-barber
+
+@user_bp.route('/barbearia/info', methods=['GET'])
+def barbearia_info():
+    from models import Barbearia
+    barbearia_id = request.args.get('barbearia_id', type=int)
+    slug         = request.args.get('slug', '').strip().lower()
+
+    if barbearia_id:
+        barbearia = Barbearia.query.get(barbearia_id)
+    elif slug:
+        barbearia = Barbearia.query.filter_by(slug=slug).first()
+    else:
+        return jsonify({"erro": "Informe barbearia_id ou slug."}), 400
+
+    if not barbearia:
+        return jsonify({"erro": "Barbearia não encontrada."}), 404
+
+    config = Configuracao.query.filter_by(barbearia_id=barbearia.id).first()
+
+    return jsonify({
+        "id":            barbearia.id,
+        "nome":          config.nome_barbearia if config and config.nome_barbearia else barbearia.nome,
+        "slug":          barbearia.slug,
+        "endereco":      config.endereco       if config else None,
+        "contato":       config.contato        if config else None,
+        "horario_inicio": config.horario_inicio.strftime('%H:%M') if config else None,
+        "horario_final":  config.horario_final.strftime('%H:%M')  if config else None,
+        "ativo":         barbearia.ativo,
+    }), 200
 
 
 # ─── Agendar ──────────────────────────────────────────────────────────────────
@@ -167,14 +208,19 @@ def realizar_agendamento():
     if not dados:
         return jsonify({"erro": "Corpo da requisição inválido."}), 400
 
-    cliente_id   = get_jwt_identity()
-    servico_id   = dados.get('servico_id')
+    cliente_id    = get_jwt_identity()
+    barbearia_id  = get_jwt().get('barbearia_id')
+    servico_id    = dados.get('servico_id')
     data_hora_str = dados.get('data_hora')
 
     if not data_hora_str or not servico_id:
         return jsonify({"erro": "Serviço e Data/Hora são obrigatórios."}), 400
 
-    if not Servico.query.get(servico_id):
+    if not barbearia_id:
+        return jsonify({"erro": "Sessão inválida. Faça login novamente."}), 401
+
+    # Garante que o serviço pertence à barbearia do cliente
+    if not Servico.query.filter_by(id=servico_id, barbearia_id=barbearia_id).first():
         return jsonify({"erro": "Serviço não encontrado."}), 404
 
     try:
@@ -182,7 +228,7 @@ def realizar_agendamento():
     except ValueError:
         return jsonify({"erro": "Formato de data inválido. Use YYYY-MM-DD HH:MM"}), 400
 
-    agora        = datetime.now()
+    agora         = datetime.now()
     limite_futuro = agora + timedelta(days=30)
 
     if data_agendamento < agora:
@@ -193,20 +239,29 @@ def realizar_agendamento():
                     f"O limite é {limite_futuro.strftime('%d-%m-%Y')}."
         }), 400
 
-    config = Configuracao.query.first()
+    # Valida horário de funcionamento usando a config DA barbearia correta
+    config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
     if config:
-        # FIX: Consistência nos operadores — bloqueia >= início e < fim do intervalo
         hora = data_agendamento.time()
         if hora < config.horario_inicio or hora >= config.horario_final:
             return jsonify({"erro": "A barbearia está fechada neste horário."}), 400
         if config.inicio_intervalo <= hora < config.final_intervalo:
             return jsonify({"erro": "O barbeiro está no intervalo."}), 400
 
-    # FIX: Captura IntegrityError para lidar com race condition de horário duplo
+    # Verifica se o horário ainda está livre (checagem antes de inserir)
+    conflito = Agendamento.query.filter_by(
+        barbearia_id=barbearia_id,
+        data_hora=data_agendamento
+    ).filter(Agendamento.status.notin_(['cancelado'])).first()
+    if conflito:
+        return jsonify({"erro": "Este horário já foi reservado. Escolha outro."}), 409
+
+    # Captura IntegrityError para race condition (dois clientes simultâneos)
     try:
         novo_agendamento = Agendamento(
-            cliente_id=cliente_id,
+            cliente_id=int(cliente_id),
             servico_id=servico_id,
+            barbearia_id=barbearia_id,
             data_hora=data_agendamento
         )
         db.session.add(novo_agendamento)
@@ -225,24 +280,29 @@ def realizar_agendamento():
 
 @user_bp.route('/horarios-disponiveis', methods=['GET'])
 def horarios_disponiveis():
-    data_str = request.args.get('data')
+    data_str     = request.args.get('data')
+    barbearia_id = request.args.get('barbearia_id', type=int)
+
     if not data_str:
         return jsonify({"erro": "O parâmetro 'data' é obrigatório."}), 400
+    if not barbearia_id:
+        return jsonify({"erro": "O parâmetro 'barbearia_id' é obrigatório."}), 400
 
     try:
         data_escolhida = datetime.strptime(data_str, '%Y-%m-%d').date()
     except ValueError:
         return jsonify({"erro": "Formato de data inválido. Use YYYY-MM-DD"}), 400
 
-    config = Configuracao.query.first()
+    # Configuração da barbearia correta (não .first() global)
+    config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
     if not config:
         return jsonify({
             "erro": "A configuração da barbearia ainda não foi definida pelo administrador."
         }), 404
 
-    # FIX: Usa duracao_minutos da config quando disponível; fallback para 60 min
     duracao = timedelta(minutes=getattr(config, 'duracao_minutos', None) or 60)
 
+    # Gera todos os slots possíveis do dia, excluindo intervalo
     horarios_possiveis = []
     atual = datetime.combine(data_escolhida, config.horario_inicio)
     fim   = datetime.combine(data_escolhida, config.horario_final)
@@ -253,8 +313,11 @@ def horarios_disponiveis():
             horarios_possiveis.append(atual)
         atual += duracao
 
+    # Horários ocupados: apenas agendamentos ATIVOS da barbearia naquele dia
     agendamentos_dia = Agendamento.query.filter(
-        db.func.date(Agendamento.data_hora) == data_escolhida
+        Agendamento.barbearia_id == barbearia_id,
+        db.func.date(Agendamento.data_hora) == data_escolhida,
+        Agendamento.status.notin_(['cancelado'])
     ).all()
     horas_ocupadas = {a.data_hora for a in agendamentos_dia}
 
@@ -272,10 +335,11 @@ def horarios_disponiveis():
 @user_bp.route('/meus-agendamentos', methods=['GET'])
 @jwt_required()
 def agendamento_usuario():
-    cliente_id = int(get_jwt_identity())
+    cliente_id   = int(get_jwt_identity())
+    barbearia_id = get_jwt().get('barbearia_id')
     agendamentos = (
         Agendamento.query
-        .filter_by(cliente_id=cliente_id)
+        .filter_by(cliente_id=cliente_id, barbearia_id=barbearia_id)
         .order_by(Agendamento.data_hora.asc())
         .all()
     )
