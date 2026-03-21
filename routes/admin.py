@@ -99,12 +99,12 @@ def login_admin():
 @admin_required
 def admin_configuracao():
     barbearia_id = get_barbearia_id()
+    barbearia = Barbearia.query.get(barbearia_id)
 
     if request.method == 'GET':
         config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
         if not config:
             return jsonify({"erro": "Configuração não encontrada."}), 404
-        barbearia = Barbearia.query.get(barbearia_id)
         return jsonify({
             "nome_barbearia":   config.nome_barbearia,
             "endereco":         config.endereco,
@@ -122,7 +122,24 @@ def admin_configuracao():
         return jsonify({"erro": "Corpo da requisição inválido."}), 400
 
     try:
+        if 'slug' in dados:
+            slug = dados['slug'].strip().lower()
+
+        if not slug:
+            return jsonify({"erro": "Slug não pode ser vazio."}), 400
+
+        slug_em_uso = Barbearia.query.filter(
+            Barbearia.slug == slug,
+            Barbearia.id != barbearia.id
+        ).first()
+
+        if slug_em_uso:
+            return jsonify({"erro" : "Slug em uso"}), 400
+
+        barbearia.slug = slug
+
         config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
+
         if not config:
             config = Configuracao(barbearia_id=barbearia_id)
             db.session.add(config)

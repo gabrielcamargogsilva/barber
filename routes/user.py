@@ -213,12 +213,18 @@ def barbearia_info():
 @user_bp.route('/agendar', methods=['POST'])
 @jwt_required()
 def realizar_agendamento():
+
     dados = request.get_json()
+    barbearia_id = get_jwt().get('barbearia_id')
+    barbearia = Barbearia.query.get(barbearia_id)
+    cliente_id = get_jwt_identity()
+
+    if not barbearia or not barbearia.ativo:
+        return jsonify({"erro": "Barbearia fechada ou inativa."}), 400
+
     if not dados:
         return jsonify({"erro": "Corpo da requisição inválido."}), 400
 
-    cliente_id    = get_jwt_identity()
-    barbearia_id  = get_jwt().get('barbearia_id')
     servico_id    = dados.get('servico_id')
     data_hora_str = dados.get('data_hora')
 
@@ -236,9 +242,22 @@ def realizar_agendamento():
     except ValueError:
         return jsonify({"erro": "Formato de data inválido. Use YYYY-MM-DD HH:MM"}), 400
 
-    agora         = datetime.now()
-    limite_futuro = agora + timedelta(days=30)
+    inicio_dia = data_agendamento.replace(hour=0, minute=0, second=0)
+    fim_dia = data_agendamento.replace(hour=23, minute=59, second=59)
 
+    ja_agendou_hoje = Agendamento.query.filter(
+        Agendamento.cliente_id == cliente_id,
+        Agendamento.data_hora >= inicio_dia,
+        Agendamento.data_hora <= fim_dia,
+        Agendamento.status != 'cancelado'
+    ).first()
+
+    if ja_agendou_hoje:
+        return jsonify({"erro": "Você já possui um agendamento hoje."}), 400
+    
+
+    agora = datetime.now()
+    limite_futuro = agora + timedelta(days=30)
     if data_agendamento < agora:
         return jsonify({"erro": "Não é possível agendar uma data ou hora passada."}), 400
     if data_agendamento > limite_futuro:
