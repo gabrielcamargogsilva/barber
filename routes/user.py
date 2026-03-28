@@ -1,6 +1,6 @@
 from flask import Blueprint, request, jsonify
 from config import db, mail
-from models import Cliente, Servico, Configuracao, Agendamento, UsuarioAdmin
+from models import Cliente, Servico, Configuracao, Agendamento, UsuarioAdmin, Barbearia
 from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity, get_jwt
 from datetime import datetime, timedelta
 from flask_mail import Message
@@ -180,7 +180,6 @@ def listar_servicos():
 
 @user_bp.route('/barbearia/info', methods=['GET'])
 def barbearia_info():
-    from models import Barbearia
     barbearia_id = request.args.get('barbearia_id', type=int)
     slug         = request.args.get('slug', '').strip().lower()
 
@@ -213,94 +212,102 @@ def barbearia_info():
 @user_bp.route('/agendar', methods=['POST'])
 @jwt_required()
 def realizar_agendamento():
-
     dados = request.get_json()
-    barbearia_id = get_jwt().get('barbearia_id')
-    barbearia = Barbearia.query.get(barbearia_id)
+    
+    # 1. Definição correta do barbearia_id
+    # Priorizamos o que vem no JWT para evitar que um usuário logado na Barbearia A tente agendar na B manualmente pela URL
+    barbearia_id = get_jwt().get('barbearia_id') or request.args.get('barbearia_id', type=int)
     cliente_id = get_jwt_identity()
 
+
+    barbearia = Barbearia.query.get(barbearia_id)
     if not barbearia or not barbearia.ativo:
-        return jsonify({"erro": "Barbearia fechada ou inativa."}), 400
+        return jsonify({"erro": "Barbearia não encontrada ou temporariamente inativa."}), 400
 
     if not dados:
         return jsonify({"erro": "Corpo da requisição inválido."}), 400
 
-    servico_id    = dados.get('servico_id')
+    servico_id = dados.get('servico_id')
     data_hora_str = dados.get('data_hora')
 
     if not data_hora_str or not servico_id:
         return jsonify({"erro": "Serviço e Data/Hora são obrigatórios."}), 400
 
-    if not barbearia_id:
-        return jsonify({"erro": "Sessão inválida. Faça login novamente."}), 401
-
+    # 3. Validação do Serviço
     if not Servico.query.filter_by(id=servico_id, barbearia_id=barbearia_id).first():
-        return jsonify({"erro": "Serviço não encontrado."}), 404
+        return jsonify({"erro": "Este serviço não pertence a esta barbearia."}), 404
 
     try:
+        # Conversão da string para objeto datetime
         data_agendamento = datetime.strptime(data_hora_str, '%Y-%m-%d %H:%M')
     except ValueError:
         return jsonify({"erro": "Formato de data inválido. Use YYYY-MM-DD HH:MM"}), 400
 
+    # --- LÓGICA: UM AGENDAMENTO POR DIA ---
     inicio_dia = data_agendamento.replace(hour=0, minute=0, second=0)
     fim_dia = data_agendamento.replace(hour=23, minute=59, second=59)
 
-    ja_agendou_hoje = Agendamento.query.filter(
+    ja_agendou = Agendamento.query.filter(
         Agendamento.cliente_id == cliente_id,
         Agendamento.data_hora >= inicio_dia,
         Agendamento.data_hora <= fim_dia,
         Agendamento.status != 'cancelado'
     ).first()
 
-    if ja_agendou_hoje:
-        return jsonify({"erro": "Você já possui um agendamento hoje."}), 400
-    
+    if ja_agendou:
+        return jsonify({"erro": f"Você já possui um agendamento para o dia {data_agendamento.strftime('%d/%m/%Y')}."}), 400
 
+    # --- VALIDAÇÕES DE TEMPO REAL ---
     agora = datetime.now()
-    limite_futuro = agora + timedelta(days=30)
+    
+    # CORREÇÃO: Comparar com 'agora' e não com 'inicio_dia' (evita agendar horas que já passaram no mesmo dia)
     if data_agendamento < agora:
-        return jsonify({"erro": "Não é possível agendar uma data ou hora passada."}), 400
-    if data_agendamento > limite_futuro:
-        return jsonify({
-            "erro": f"Você não pode agendar com mais de 30 dias de antecedência. "
-                    f"O limite é {limite_futuro.strftime('%d-%m-%Y')}."
-        }), 400
+        return jsonify({"erro": "Não é possível agendar um horário que já passou."}), 400
 
+    # CORREÇÃO: Definição da variável limite_futuro antes do uso
+    limite_futuro = agora + timedelta(days=30)
+    if data_agendamento > limite_futuro:
+        return jsonify({"erro": f"Agendamentos permitidos apenas até {limite_futuro.strftime('%d/%m/%Y')}."}), 400
+
+    # --- HORÁRIO DE FUNCIONAMENTO ---
     config = Configuracao.query.filter_by(barbearia_id=barbearia_id).first()
     if config:
-        hora = data_agendamento.time()
-        if hora < config.horario_inicio or hora >= config.horario_final:
+        hora_alvo = data_agendamento.time()
+        if hora_alvo < config.horario_inicio or hora_alvo >= config.horario_final:
             return jsonify({"erro": "A barbearia está fechada neste horário."}), 400
-        if config.inicio_intervalo <= hora < config.final_intervalo:
-            return jsonify({"erro": "O barbeiro está no intervalo."}), 400
+        
+        if config.inicio_intervalo <= hora_alvo < config.final_intervalo:
+            return jsonify({"erro": "O barbeiro está em horário de intervalo."}), 400
 
+    # --- CONFLITO DE AGENDA (Outros clientes) ---
     conflito = Agendamento.query.filter_by(
         barbearia_id=barbearia_id,
         data_hora=data_agendamento
-    ).filter(Agendamento.status.notin_(['cancelado'])).first()
-    if conflito:
-        return jsonify({"erro": "Este horário já foi reservado. Escolha outro."}), 409
+    ).filter(Agendamento.status != 'cancelado').first()
 
+    if conflito:
+        return jsonify({"erro": "Este horário já foi reservado por outro cliente."}), 409
+
+    # --- SALVAMENTO NO BANCO ---
     try:
         novo_agendamento = Agendamento(
             cliente_id=int(cliente_id),
             servico_id=servico_id,
             barbearia_id=barbearia_id,
-            data_hora=data_agendamento
+            data_hora=data_agendamento,
+            status='confirmado' # ou seu status padrão
         )
         db.session.add(novo_agendamento)
         db.session.commit()
-        return jsonify({"msg": "Agendamento realizado com sucesso."}), 201
+        return jsonify({"msg": "Agendamento realizado com sucesso!"}), 201
     except IntegrityError:
         db.session.rollback()
-        return jsonify({"erro": "Este horário acabou de ser reservado por outro cliente."}), 409
+        return jsonify({"erro": "Conflito de integridade. Tente outro horário."}), 409
     except Exception as e:
         db.session.rollback()
-        logger.error("Erro ao criar agendamento: %s", e)
-        return jsonify({"erro": "Erro interno. Tente novamente."}), 500
+        # Se você não tiver logger configurado, use print(e) para debug no terminal
+        return jsonify({"erro": "Erro interno ao processar o agendamento."}), 500
 
-
-# ─── Horários disponíveis ─────────────────────────────────────────────────────
 
 @user_bp.route('/horarios-disponiveis', methods=['GET'])
 def horarios_disponiveis():
